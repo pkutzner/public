@@ -1,4 +1,4 @@
-# Don't delete these
+# We chose not to delete these
 $WhitelistedApps = @(
     'Microsoft.WindowsNotepad',
     'Microsoft.CompanyPortal',
@@ -20,7 +20,7 @@ $WhitelistedApps = @(
     'Microsoft.DesktopAppInstaller',
     'WindSynthBerry',
     'MIDIBerry',
-    'Slack',
+    #'Slack',
     'Microsoft.SecHealthUI',
     'WavesAudio.MaxxAudioProforDell2019',
     'Dell Optimizer Core',
@@ -127,11 +127,13 @@ $Bloatware = @(
     "*Facebook*"
     "*Flipboard*"
     "*gaming*"
+    "*LinkedIn*"
     "*Minecraft*"
     "*Office*"
     "*OneDrive*"
     "*PandoraMediaInc*"
     "*Royal Revolt*"
+    "*Slack*"
     "*Speed Test*"
     "*Spotify*"
     "*Sway*"
@@ -215,6 +217,12 @@ $Bloatware = @(
     #"Microsoft.PowerAutomateDesktop"
     #"MicrosoftWindows.Client.WebExperience"
 )
+
+$patternSID = 'S-1-5-21-\d+-\d+\-\d+\-\d+$'
+$profiles = @()
+$profiles = Get-CimInstance -ClassName Win32_UserProfile -Filter 'Special=False' -Property SID | Select -ExpandProperty SID
+$users = @()
+$users += Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\*' | Where-Object {($_.PSChildName -match $PatternSID) -and ($_.PSChildName -in $profiles)} | Select @{Name='SID'; Expression={$_.PSChildName}},@{Name='UserHive';Expression={"$($_.ProfileImagePath)\NTUSER.DAT"}},@{Name='UserName';Expression={$_.ProfileImagePath -replace '^(.*[\\\/])',''}}
 
 function Enable-Privilege {
     param($Privilege)
@@ -351,7 +359,6 @@ function Remove-AI {
         @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\WSAIFabricSvc'; Name = 'Start'; Value = 4; Type = 'DWORD' }
     )
 
-    #$scriptPath = Split-Path $MyInvocation.MyCommand.Path -Parent
     $logfile = "$(Join-Path -Path $scriptPath -ChildPath 'Remove-AI.log')"
 	$ErrorActionPreference = 'SilentlyContinue'
     $OriginalProgressPreference = $ProgressPreference
@@ -400,43 +407,6 @@ function Remove-AI {
     if (Get-Service -Name WSAIFabricSvc -ErrorAction SilentlyContinue) {
         Stop-Service -Name WSAIFabricSvc -Force -ErrorAction SilentlyContinue
     }
-    $exported = $false
-    $backupDir = "C:\Temp"
-    $backupFile = 'WSAIFabricSvc.reg'
-    if (-not (Test-Path -Path $backupDir -PathType Container)) {
-        try {
-            New-Item -Path $backupDir -ItemType Directory -ErrorAction Stop
-        } catch {
-            Write-Warning $_.Exception.Message
-        }
-    }
-    if (Test-Path -Path "HKLM:\SYSTEM\CurrentControlSet\Services\WSAIFabricSvc") {
-        if (-not (Test-Path -Path $(Join-Path -Path $backupDir -ChildPath $backupFile))) {
-            try {
-                Reg.exe export 'HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\WSAIFabricSvc' $(Join-Path -Path $backupDir -ChildPath $backupFile) >$null
-                Write-Output "Backed up 'HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\WSAIFabricSvc'"
-                $exported = $true
-            } catch {
-                Write-Warning $_.Exception.Message
-            }
-        }
-    }
-
-    if ($exported) {
-        try {
-            (Get-WmiObject -Class Win32_Service -Filter "Name='WSAIFabricSvc'" -ErrorAction SilentlyContinue).Delete() | Out-Null
-        } catch {
-            Write-Warning "Service already uninstalled or missing."
-            Write-Warning $_.Exception.Message
-        }
-    }
-
-    if (-not (Test-Path -Path $(Join-Path -Path $backupDir -ChildPath 'HKLM_Copilot.reg'))) {
-        Reg.exe export 'HKEY_CLASSES_ROOT\.copilot' $(Join-Path -Path $backupDir -ChildPath 'HKLM_Copilot.reg') >$null
-    }
-    if (-not (Test-Path -Path $(Join-Path -Path $backupDir -ChildPath 'HKCU_Copilot.reg'))) {
-        Reg.exe export 'HKEY_CURRENT_USER\Software\Classes\.copilot' $(Join-Path -Path $backupDir -ChildPath 'HKCU_Copilot.reg') >$null
-    }
     try {
         Remove-Item -Path "HKCU:\Software\Classes\.copilot" -Recurse -Force -ErrorAction Stop | Out-Null
         Write-Output 'Removed HKCU:\Software\Classes\.copilot'
@@ -455,8 +425,7 @@ function Remove-AI {
     }
     Remove-PSDrive -Name HKCR
 
-
-
+    New-PSDrive -Name HKU -PSProvider Registry -Root 'HKEY_USERS'
     $hives = @( 'HKLM', 'HKCU' )
     foreach ($hive in $hives) {
         $registrySettings = @(
@@ -502,13 +471,35 @@ function Remove-AI {
                 }
             }
         }
+
+        # Do the same for other system users...
+        if ($hive -eq 'HKCU') {
+            # Do the same for other users
+            foreach ($user in ($users | Where-Object {$_ -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
+                if (Test-Path -Path $user.UserHive) {
+                    reg load "HKU\$($user.SID)" $user.UserHive
+                    foreach ($setting in $registrySettings) {
+                        $userPath = $setting.Path.Replace("$($hive):","HKU:\$($user.SID)")
+                        if (!(Test-Path -Path $userPath)) {
+                            New-Item -Path $userPath -Force | Out-Null
+                        }
+                        if (Test-Path -Path $userPath) {
+                            try {
+                                New-ItemProperty -Path $userPath -Name $setting.Name -Value $setting.Value -PropertyType $setting.Type -Force -ErrorAction Stop | Out-Null
+                                Write-Output "Set $($setting.Name) to $($setting.Value) for $($user.UserName)"
+                            } catch {
+                                Write-Warning $_.Exception.Message
+                            }
+                        }
+                    }
+                    reg unload "HKU\$($user.SID)"
+                }
+            }
+        }
     }
+    Remove-PSDrive -Name HKU
 
     $store = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore'
-
-    # SID 'S-1-5-58' is 'NT AUTHORITY\SYSTEM'
-    #$users = @('S-1-5-58'); if (Test-Path -Path $store) { $users += $((Get-ChildItem $store -ea 0 | Where-Object {$_ -like '*S-1-5-21*'}).PSChildName) }
-    $users = Get-CimInstance -ClassName Win32_UserProfile -Filter "Special=False" -Property SID | Select SID
 
     # Use EOL trick to uninstall some locked packages
     foreach ($choice in $aiPackages) {
@@ -528,7 +519,6 @@ function Remove-AI {
             Remove-AppxProvisionedPackage -PackageName $PackageName -Online -AllUsers | Out-Null
             Write-Output "AppxProvisionedPackage $($PackageName) removed."
         }
-        #$appxpackage = Get-AppxPackage -AllUsers
         foreach ($appx in $($appxpackage | Where-Object {$_.PackageFullName -like "*$choice*"})) {
             $PackageFullName = $appx.PackageFullName
             $PackageFamilyName = $appx.PackageFamilyName
@@ -539,24 +529,21 @@ function Remove-AI {
             #$inboxApp = "$store\InboxApplications\$PackageFullname"
             $inboxApps = @(Get-ChildItem -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\InboxApplications" | Where-Object {$_.PSChildName -like "$PackageFullName*"} | Select -ExpandProperty Name)
             foreach ($inboxApp in $inboxApps) {
-                Remove-Item -Path $inboxApp -Force | Out-Null
+                try {
+                    Remove-Item $inboxApp -Force | Out-Null
+                } catch {
+                    Write-Warning $_.Exception.Message
+                }
             }
 
             foreach ($user in $appx.PackageUserInformation) {
                 $sid = $user.UserSecurityID.SID
-                if ($users -notcontains $sid) {
-                    $users += $sid
+                if ($users.SID -contains $sid) {
+                    $uname = ($users | Where-Object {$_.SID -eq $sid}).UserName
+                    New-Item "$store\EndOfLife\$sid\$PackageFullName" -Force | Out-Null
+                    Remove-AppxPackage -Package $PackageFullName -User $sid -ErrorAction SilentlyContinue | Out-Null
+                    Write-Output "Removed $($PackageFullName) for user $($uname)."
                 }
-                try {
-                    $SIDObject = New-Object System.Security.Principal.SecurityIdentifier($sid)
-                    $account = $SIDObject.Translate([System.Security.Principal.NTAccount]) | Select-Object -Property Value
-                } catch {
-                    Write-Warning "Error translating SID '$($sid)' to account name."
-                    Write-Warning $_.Exception.Message
-                }
-                New-Item "$store\EndOfLife\$sid\$PackageFullName" -Force | Out-Null
-                Remove-AppxPackage -Package $PackageFullName -User $sid -ErrorAction SilentlyContinue | Out-Null
-                Write-Output "Removed $($PackageFullName) for user $($account.Value)."
             }
             Remove-AppxPackage -Package $PackageFullName -AllUsers -ErrorAction SilentlyContinue | Out-Null
             Write-Output "Removed $($PackageFullName) for all users."
@@ -680,35 +667,10 @@ function Disable-Dlls {
 }
 
 function Remove-Bloat {
-    #$packages = @(
-    #    'MSTeams'
-    #    'OneDrive'
-    #    'Microsoft.OutlookForWindows'
-    #    'WebExperience'
-    #    # extras
-    #    'MicrosoftTeams'
-    #    'Microsoft.MicrosoftOfficeHub'
-    #    'Microsoft.PowerAutomateDesktop'
-    #    'Microsoft.WindowsSoundRecorder'
-    #    'Microsoft.Xbox.TCUI'
-    #    'Microsoft.XboxApp'
-    #    'Microsoft.XboxGameOverlay'
-    #    'Microsoft.XboxIdentityProvider'
-    #    'Microsoft.XboxSpeechToTextOverlay'
-    #    'Microsoft.GamingApp'
-    #)
-
     $store = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore'
-    $firstRunScript = @'
-$appname1 = "Outlook (New)"
-((New-Object -Com Shell.Application).NameSpace('shell:::{4234d49b-0245-4df3-b780-3893943456e1}').Items() | ?{$_.Name -eq $appname1}).Verbs() | ?{$_.Name.replace('&','') -match 'Unpin from taskbar'} | %{$_.DoIt(); $exec = $true}
- ; $started = $true }
-'@
-
 	$ErrorActionPreference = 'SilentlyContinue'
     $OriginalProgressPreference = $ProgressPreference
     $ProgressPreference = 'SilentlyContinue'
-    #$scriptPath = Split-Path $MyInvocation.MyCommand.Path -Parent
     $logfile = "$(Join-Path -Path $scriptPath -ChildPath 'Remove-Bloat.log')"
 
     Start-Transcript -Path $logfile -Force
@@ -750,16 +712,11 @@ $appname1 = "Outlook (New)"
 		'HKCR:\Extensions\ContractId\Windows.ShareTarget\PackageId\ActiproSoftwareLLC.562882FEEB491_2.6.18.18_neutral__24pqs290vpjk0'
 	)
 
-    # SID 'S-1-5-58' is 'NT AUTHORITY\SYSTEM'
-    #$users = @('S-1-5-58'); if (Test-Path -Path $store) { $users += $((Get-ChildItem $store -ea 0 | Where-Object {$_ -like '*S-1-5-21*'}).PSChildName) }
-    $users = Get-CimInstance -ClassName Win32_UserProfile -Filter 'Special=False' -Properties SID | Select SID
     New-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" -Name AllowDevelopmentWithoutDevLicense -PropertyType DWORD -Value 1 -Force | Out-Null
-    #foreach ($choice in $packages) {
     foreach ($choice in $Bloatware) {
         if ([string]::IsNullOrWhiteSpace($choice)) {
             continue
         }
-        #$provisioned = Get-AppxProvisionedPackage -Online
 		$provisioned = Get-AppxProvisionedPackage -Online | Where-Object { $_.DisplayName -in $Bloatware -and $_.DisplayName -notin $appstoignore -and $_.DisplayName -notlike 'MicrosoftWindows.Voice*' -and $_.DisplayName -notlike 'Microsoft.LanguageExperiencePack*' -and $_.DisplayName -notlike 'MicrosoftWindows.Speech*' }
 		foreach ($appxprov in $provisioned) {
 			$packagename = $appxprov.PackageName
@@ -772,7 +729,6 @@ $appname1 = "Outlook (New)"
 				Write-Output "Unable to remove $displayname AppX Provisioning Package"
 			}
 		}
-        #$appxpackage = Get-AppxPackage -AllUsers
 		$appxpackage = Get-AppxPackage -AllUsers | Where-Object { $_.Name -in $Bloatware -and $_.Name -notin $appstoignore -and $_.Name -notlike 'MicrosoftWindows.Voice*' -and $_.Name -notlike 'Microsoft.LanguageExperiencePack*' -and $_.Name -notlike 'MicrosoftWindows.Speech*' }
 		foreach ($appxapp in $appxinstalled) {
 			$packagename = $appxapp.PackageFullName
@@ -798,7 +754,6 @@ $appname1 = "Outlook (New)"
             Remove-AppxProvisionedPackage -PackageName $PackageName -Online -AllUsers | Out-Null
             Write-Output "AppxProvisionedPackage $($PackageName) removed."
         }
-        #$appxpackage = Get-AppxPackage -AllUsers
         foreach ($appx in $($appxpackage | Where-Object {$_.PackageFullName -like "*$choice*"})) {
             $PackageFullName = $appx.PackageFullName
             $PackageFamilyName = $appx.PackageFamilyName
@@ -806,41 +761,77 @@ $appname1 = "Outlook (New)"
             Set-NonRemovableAppsPolicy -Online -PackageFamilyName $PackageFamilyName -NonRemovable 0 | Out-Null
 
             # Remove Inbox Apps
-            #$inboxApp = "$store\InboxApplications\$PackageFullname"
             $inboxApps = @(Get-ChildItem -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\InboxApplications" | Where-Object {$_.PSChildName -like "$PackageFullName*"} | Select -ExpandProperty Name)
             foreach ($inboxApp in $inboxApps) {
-                Remove-Item -Path $inboxApp -Force | Out-Null
+                try {
+                    Remove-Item $inboxApp -Force | Out-Null
+                } catch {
+                    Write-Warning $_.Exception.Message
+                }
             }
 
             foreach ($user in $appx.PackageUserInformation) {
                 $sid = $user.UserSecurityID.SID
-                if ($users -notcontains $sid) {
-                    $users += $sid
+                if ($users.SID -contains $sid) {
+                    $uname = ($users | Where-Object {$_.SID -eq $sid}).UserName
+                    New-Item "$store\EndOfLife\$sid\$PackageFullName" -Force | Out-Null
+                    Remove-AppxPackage -Package $PackageFullName -User $sid -ErrorAction SilentlyContinue | Out-Null
+                    Write-Output "Removed $($PackageFullName) for user $($uname)."
                 }
-                try {
-                    $SIDObject = New-Object System.Security.Principal.SecurityIdentifier($sid)
-                    $account = $SIDObject.Translate([System.Security.Principal.NTAccount]) | Select-Object -Property Value
-                } catch {
-                    Write-Warning "Error translating SID '$($sid)' to account name."
-                    Write-Warning $_.Exception.Message
-                }
-                New-Item "$store\EndOfLife\$sid\$PackageFullName" -Force | Out-Null
-                Remove-AppxPackage -Package $PackageFullName -User $sid -ErrorAction SilentlyContinue | Out-Null
-                Write-Output "Removed $($PackageFullName) for user $($account.Value)."
             }
             Remove-AppxPackage -Package $PackageFullName -AllUsers -ErrorAction SilentlyContinue | Out-Null
             Write-Output "Removed $($PackageFullName) for all users."
         }
         if ($choice -like "*OneDrive*") {
+            # Stop any running OneDrive processes
             Stop-Process -Name "OneDrive" -Force -ErrorAction SilentlyContinue | Out-Null
-            Start-Process -FilePath "$env:SystemRoot\System32\OneDriveSetup.exe" -ArgumentList "/uninstall" -NoNewWindow -Wait
-            Remove-Item -Path "$env:USERPROFILE\OneDrive" -Recurse -Force -ErrorAction SilentlyContinue | Out-Null
-            Remove-Item -Path "$env:SystemRoot\System32\OneDriveSetup.exe" -Force
+            # Load the HKEY_USERS hive if it's not already loaded...
+            if ((Get-PSDrive -PSProvider Registry).Name -notcontains 'HKU') {
+                New-PSDrive -Name HKU -PSProvider Registry -Root 'HKEY_USERS' | Out-Null
+                $removeHKU = $true
+            }
+            # Load the default user hive that gets copied for every new user profile
+            reg load "HKU\DEFAULT" "C:\Users\Default\NTUSER.DAT"
+            # Get the location of the OneDriveSetup.exe for the default profile
+            $odp = (Get-ItemProperty -path 'HKU:\DEFAULT\SOFTWARE\Microsoft\Windows\CurrentVersion\Run').OneDriveSetup.Replace(' /thfirstsetup','')
+            # Unload the default profile hive
+            reg unload "HKU\DEFAULT"
+            # Unload the HKEY_USERS hive if we loaded it a few steps earlier
+            if ($removeHKU) {
+                Remove-PSDrive -Name HKU | Out-Null
+                Remove-Variable removeHKU
+            }
+            # Uninstall OneDrive from current user
+            Start-Process -FilePath "$odp" -ArgumentList "/uninstall" -NoNewWindow -Wait
             try {
                 New-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows' -Name DisableFileSyncNGSC -Value 1 -PropertyType DWORD -Force -ErrorAction Stop | Out-Null
             } catch {
                 Write-Warning $_.Exception.Message
             }
+            # Uninstall OneDrive from users
+            if ((Get-PSDrive -PSProvider Registry).Name -notcontains 'HKU') {
+                New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS" | Out-Null
+                $removeHKU = $true
+            }
+            foreach ($user in ($users | Where-Object {$_.SID -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
+                reg load "HKU\$($user.SID)" $user.UserHive
+                $runKey = "HKU:\$($user.SID)\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+                $odVal = Get-ItemProperty -Path $runKey -Name OneDriveSetup
+                if ($odVal -eq $null) {
+                    try {
+                        New-ItemProperty -Path $runKey -Name OneDriveSetup -Value "$($odp) /uninstall" -PropertyType String -Force -ErrorAction Stop | Out-Null
+                    } catch {
+                        Write-Warning $_.Exception.Message
+                    }
+                }
+                reg unload "HKU\$($user.SID)"
+                Write-Output "Removed OneDrive setup from $($user.UserName)"
+            }
+            if ($removeHKU) {
+                Remove-PSDrive -Name HKU | Out-Null
+                Remove-Variable removeHKU
+            }
+
         }
         if ($choice -like "*Microsoft.OutlookForWindows*") {
             Remove-Item -Path "HKLM:\SOFTWARE\Microsoft\WindowsUpdate\Orchestrator\UScheduler_Oobe\OutlookUpdate" -Re
@@ -904,25 +895,29 @@ $appname1 = "Outlook (New)"
 
     # Do the same as above for all users
     New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS" | Out-Null
-    foreach ($user in $users) {
-        $wsKey = "HKU:\$user\SOFTWARE\Microsoft\Windows\CurrentVersion\Search"
-        if (!(Test-Path -Path $wsKey)) {
-            New-Item -Path $wsKey -Force | Out-Null
-        }
-        try {
-            New-ItemProperty -Path $wsKey -Name BingSearchEnabled -Value 0 -PropertyType DWORD -Force -ErrorAction Stop | Out-Null
-            Write-Output "Disabled Bing Search for sid $user"
-        } catch {
-            Write-Warning $_.Exception.Message
+    foreach ($user in ($users | Where-Object {$_.SID -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
+        if (Test-Path -Path $user.UserHive) {
+            reg load "HKU\$($user.SID)" $user.UesrHive
+            $wsKey = "HKU:\$($user.SID)\SOFTWARE\Microsoft\Windows\CurrentVersion\Search"
+            if (!(Test-Path -Path $wsKey)) {
+                New-Item -Path $wsKey -Force | Out-Null
+            }
+            try {
+                New-ItemProperty -Path $wsKey -Name BingSearchEnabled -Value 0 -PropertyType DWORD -Force -ErrorAction Stop | Out-Null
+                Write-Output "Disabled Bing Search for sid $($user.UserName)"
+            } catch {
+                Write-Warning $_.Exception.Message
+            }
+            reg unload "HKU\$($user.SID)"
         }
     }
+    Remove-PSDrive -Name HKU | Out-Null
     try {
         New-ItemProperty -Path 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Search' -Name BingSearchEnabled -Value 0 -PropertyType DWORD -Force -ErrorAction Stop | Out-Null
         Write-Output "Disabled Bing Search for current user"
     } catch {
         Write-Warning $_.Exception.Message
     }
-    Remove-PSDrive -Name HKU | Out-Null
 
     # Disable Windows Feedback Experience sending anonymous data
     $pKey = 'HKCU:\Software\Microsoft\Siuf\Rules'
@@ -938,23 +933,22 @@ $appname1 = "Outlook (New)"
 
     # Do the same as above for all users
     New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS" | Out-Null
-    foreach ($user in $users) {
-        try {
-            $SIDObject = New-Object System.Security.Principal.SecurityIdentifier($user)
-            $account = $SIDObject.Translate([System.Security.Principal.NTAccount]) | Select-Object -Property Value
-        } catch {
-            Write-Warning "Error translating SID '$($user)' to account name."
-            Write-Warning $_.Exception.Message
-        }
-        $pKey = "HKU:\$user\Software\Microsoft\Siuf\Rules"
-        if (!(Test-Path -Path $pKey)) {
-            New-Item -Path $pKey -Force | Out-Null
-        }
-        try {
-            New-ItemProperty -Path $pKey -Name PeriodInNanoSeconds -Value 0 -PropertyType DWORD -Force -ErrorAction Stop | Out-Null
-            Write-Output "Disabled WFE for sid $account"
-        } catch {
-            Write-Warning $_.Exception.Message
+    foreach ($user in ($users | Where-Object {$_.SID -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
+        if (Test-Path -Path $user.UserHive) {
+            reg load "HKU\$($user.SID)" $user.UesrHive
+            $pKey = "HKU:\$($user.SID)\Software\Microsoft\Siuf\Rules"
+            if (!(Test-Path -Path $pKey)) {
+                New-Item -Path $pKey -Force | Out-Null
+            }
+            if (Test-Path -Path $pKey) {
+                try {
+                    New-ItemProperty -Path $pKey -Name PeriodInNanoSeconds -Value 0 -PropertyType DWORD -Force -ErrorAction Stop | Out-Null
+                    Write-Output "Disabled Windows Feedback Experience for $($user.UserName)"
+                } catch {
+                    Write-Warning $_.Exception.Message
+                }
+            }
+            reg unload "HKU\$($user.SID)"
         }
     }
     Remove-PSDrive -Name HKU | Out-Null
@@ -975,23 +969,22 @@ $appname1 = "Outlook (New)"
 
     # Do the same as above for all users
     New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS" | Out-Null
-    foreach ($user in $users) {
-        try {
-            $SIDObject = New-Object System.Security.Principal.SecurityIdentifier($user)
-            $account = $SIDObject.Translate([System.Security.Principal.NTAccount]) | Select-Object -Property Value
-        } catch {
-            Write-Warning "Error translating SID '$($user)' to account name."
-            Write-Warning $_.Exception.Message
-        }
-        $pplKey = "HKU:\$user\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\People"
-        if (!(Test-Path -Path $pplKey)) {
-            New-Item -Path $pplKey -Force | Out-Null
-        }
-        try {
-            New-ItemProperty -Path $pplKey -Name PeopleBand -Value 0 -PropertyType DWORD -Force -ErrorAction Stop | Out-Null
-            Write-Output "Disabled WFE for sid $account"
-        } catch {
-            Write-Warning $_.Exception.Message
+    foreach ($user in ($users | Where-Object {$_.SID -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
+        if (Test-Path -Path $user.UserHive) {
+            reg load "HKU\$($user.SID)" $user.UesrHive
+            $pplKey = "HKU:\$($user.SID)\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\People"
+            if (!(Test-Path -Path $pplKey)) {
+                New-Item -Path $pplKey -Force | Out-Null
+            }
+            if (Test-Path -Path $pplKey) {
+                try {
+                    New-ItemProperty -Path $pplKey -Name PeopleBand -Value 0 -PropertyType DWORD -Force -ErrorAction Stop | Out-Null
+                    Write-Output "Disabled people icon for $($user.UserName)"
+                } catch {
+                    Write-Warning $_.Exception.Message
+                }
+            }
+            reg unload "HKU\$($user.SID)"
         }
     }
     Remove-PSDrive -Name HKU | Out-Null
@@ -1030,34 +1023,31 @@ $appname1 = "Outlook (New)"
 
     # Do the same as above for all users
     New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS" | Out-Null
-    foreach ($user in $users) {
-        try {
-            $SIDObject = New-Object System.Security.Principal.SecurityIdentifier($user)
-            $account = $SIDObject.Translate([System.Security.Principal.NTAccount]) | Select-Object -Property Value
-        } catch {
-            Write-Warning "Error translating SID '$($user)' to account name."
-            Write-Warning $_.Exception.Message
-        }
-        $items = @(
-            @{ key = "HKU:\$user\SOFTWARE\Microsoft\Personalization\Settings"; names = @('AcceptedPrivacyPolicy'); values = @(0); types = @('DWORD') }
-            @{ key = "HKU:\$user\SOFTWARE\Microsoft\InputPersonalization"; names = @('RestrictImplicitTextCollection','RestrictImplicitInkCollection'); values = @(1,1); types = @('DWORD','DWORD') }
-            @{ key = "HKU:\$user\SOFTWARE\Microsoft\InputPersonalization\TrainedDataStore"; names = @('HarvestContacts'); values = @(0); types = @('DWORD') }
-        )
-        foreach ($item in $items) {
-            if (!(Test-Path -Path $item.key)) {
-                New-Item -Path $item.key -Force | Out-Null
-            }
-            $i = 0
-            while ($i -lt $item.names.Count) {
-                try {
-                    New-ItemProperty -Path $item.key -Name $item.names[$i] -Value $item.values[$i] -PropertyType $item.types[$i] -Force -ErrorAction Stop | Out-Null
-                } catch {
-                    Write-Warning $_.Exception.Message
+    foreach ($user in ($users | Where-Object {$_.SID -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
+        if (Test-Path -Path $user.UserHive) {
+            reg load "HKU\$($user.SID)" $user.UesrHive
+            $items = @(
+                @{ key = "HKU:\$($user.SID)\SOFTWARE\Microsoft\Personalization\Settings"; names = @('AcceptedPrivacyPolicy'); values = @(0); types = @('DWORD') }
+                @{ key = "HKU:\$($user.SID)\SOFTWARE\Microsoft\InputPersonalization"; names = @('RestrictImplicitTextCollection','RestrictImplicitInkCollection'); values = @(1,1); types = @('DWORD','DWORD') }
+                @{ key = "HKU:\$($user.SID)\SOFTWARE\Microsoft\InputPersonalization\TrainedDataStore"; names = @('HarvestContacts'); values = @(0); types = @('DWORD') }
+            )
+            foreach ($item in $items) {
+                if (!(Test-Path -Path $item.key)) {
+                    New-Item -Path $item.key -Force | Out-Null
                 }
-                $i++
+                $i = 0
+                while ($i -lt $item.names.Count) {
+                    try {
+                        New-ItemProperty -Path $item.key -Name $item.names[$i] -Value $item.values[$i] -PropertyType $item.types[$i] -Force -ErrorAction Stop | Out-Null
+                    } catch {
+                        Write-Warning $_.Exception.Message
+                    }
+                    $i++
+                }
             }
+            reg unload "HKU\$($user.SID)"
+            Write-Output "Disabled Cortana for $($user.UserName)"
         }
-        Write-Output "Disabled WFE for sid $account"
     }
     Remove-PSDrive -Name HKU | Out-Null
 
@@ -1078,8 +1068,13 @@ $appname1 = "Outlook (New)"
     Write-Output "Removed 3D Objects from explorer 'My Computer' submenu"
 
     $ccKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent'
-    $oemKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'
+    $oemKey = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'
 
+    $ccItems = @(
+        'DisableWindowsConsumerFeatures'
+        'DisableConsumerAccountStateContent'
+        'DisableCloudOptimizedContent'
+    )
     $oemItems = @(
         'ContentDeliveryAllowed'
         'OemPreInstalledAppsEnabled'
@@ -1089,6 +1084,7 @@ $appname1 = "Outlook (New)"
         'SystemPaneSuggestionsEnabled'
     )
 
+    # Remove Bing results from Windows Search Bar
     $wsKey = 'HKLM:\SOFTWARE\Policies\Winodws\Windows Search'
     if (!(Test-Path -Path $wsKey)) {
         New-Item -Path $wsKey -Force | Out-Null
@@ -1106,47 +1102,50 @@ $appname1 = "Outlook (New)"
         }
     }
 
-    try {
-        New-ItemProperty -Path $ccKey -Name DisableWindowsConsumerFeatures -Value 1 -PropertyType DWORD -Force -ErrorAction Stop | Out-Null
-        Write-Output "Disabled Windows Consumer Features"
-    } catch {
-        Write-Warning $_.Exception.Message
-    }
-
-    foreach ($i in $oemItems) {
-        try {
-            New-ItemProperty -Path $oemKey -Name $i -Value 0 -PropertyType DWORD -Force -ErrorAction Stop | Out-Null
-            Write-Output Added "$oemKey\$i with value 0 of type DWORD"
-        } catch {
-            Write-Warning $_.Exception.Message
-        }
-    }
-
-    New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS"
-    foreach ($user in $users) {
-        try {
-            $SIDObject = New-Object System.Security.Principal.SecurityIdentifier($user)
-            $account = $SIDObject.Translate([System.Security.Principal.NTAccount]) | Select-Object -Property Value
-        } catch {
-            Write-Warning "Error translating SID '$($user)' to account name."
-            Write-Warning $_.Exception.Message
-        }
-        $oemKey = "HKU:\$user\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
-        if (!(Test-Path -Path $oemKey)) {
-            New-Item -Path $oemKey -Force | Out-Null
-        }
-        if (Test-Path -Path $oemKey) {
-            foreach ($i in $oemItems) {
-                try {
-                    New-ItemProperty -Path $oemKey -Name $i -Value 0 -PropertyType DWORD -Force -ErrorAction Stop | Out-Null
-                    Write-Output "Set $oemKey\$i to value 0 type DWORD"
-                } catch {
-                    Write-Warning $_.Exception.Message
-                }
+    if (Test-Path -Path $ccKey) {
+        foreach ($i in $ccItems) {
+            try {
+                New-ItemProperty -Path $ccKey -Name $i -Value 1 -PropertyType DWORD -Force -ErrorAction Stop | Out-Null
+            } catch {
+                Write-Warning $_.Exception.Message
             }
         }
     }
-    Remove-PSDrive -Name HKU
+
+    if (Test-Path -Path $oemKey) {
+        foreach ($i in $oemItems) {
+            try {
+                New-ItemProperty -Path $oemKey -Name $i -Value 0 -PropertyType DWORD -Force -ErrorAction Stop | Out-Null
+                Write-Output Added "$oemKey\$i with value 0 of type DWORD"
+            } catch {
+                Write-Warning $_.Exception.Message
+            }
+        }
+    }
+
+    # Do the same as above for all users
+    New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS" | Out-Null
+    foreach ($user in ($users | Where-Object {$_.SID -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
+        if (Test-Path -Path $user.UserHive) {
+            reg load "HKU\$($user.SID)" $user.UesrHive
+            $oemKey = "HKU:\$($user.SID)\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
+            if (!(Test-Path -Path $oemKey)) {
+                New-Item -Path $oemKey -Force | Out-Null
+            }
+            if (Test-Path -Path $oemKey) {
+                foreach ($i in $oemItems) {
+                    try {
+                        New-ItemProperty -Path $oemKey -Name $i -Value 0 -PropertyType DWORD -Force -ErrorAction Stop | Out-Null
+                    } catch {
+                        Write-Warning $_.Exception.Message
+                    }
+                }
+            }
+            reg unload "HKU\$($user.SID)"
+            Write-Output "Disabled promotional content for user $($user.UserName)"
+        }
+    }
+    Remove-PSDrive -Name HKU | Out-Null
 
     # Remove Mixed Reality Portal
     $mrKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Holographic'
@@ -1158,27 +1157,24 @@ $appname1 = "Outlook (New)"
             Write-Warning $_.Exception.Message
         }
     }
-
+    # Do the same as above for all users
     New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS" | Out-Null
-    foreach ($user in $users) {
-        try {
-            $SIDObject = New-Object System.Security.Principal.SecurityIdentifier($user)
-            $account = $SIDObject.Translate([System.Security.Principal.NTAccount]) | Select-Object -Property Value
-        } catch {
-            Write-Warning "Error translating SID '$($user)' to account name."
-            Write-Warning $_.Exception.Message
-        }
-        $mrKey = "HKU:\$user\Software\Microsoft\Windows\CurrentVersion\Holographic"
-        if (!(Test-Path -Path $mrKey)) {
-            New-Item -Path $mrKey -Force | Out-Null
-        }
-        if (Test-Path -Path $mrKey) {
-            try {
-                New-ItemProperty -Path $mrKey -Name FirstRunSucceeded -Value 0 -PropertyType DWORD -Force -ErrorAction Stop | Out-Null
-                Write-Output "Prepped RealityPortal removal for $account"
-            } catch {
-                Write-Warning $_.Exception.Message
+    foreach ($user in ($users | Where-Object {$_.SID -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
+        if (Test-Path -Path $user.UserHive) {
+            reg load "HKU\$($user.SID)" $user.UesrHive
+            $mrKey = "HKU:\$($user.SID)\Software\Microsoft\Windows\CurrentVersion\Holographic"
+            if (!(Test-Path -Path $mrKey)) {
+                New-Item -Path $mrKey -Force | Out-Null
             }
+            if (Test-Path -Path $mrKey) {
+                try {
+                    New-ItemProperty -Path $mrKey -Name FirstRunSucceeded -Value 0 -PropertyType DWORD -Force -ErrorAction Stop | Out-Null
+                    Write-Output "Prepped RealityPortal removal for $($user.UserName)"
+                } catch {
+                    Write-Warning $_.Exception.Message
+                }
+            }
+            reg unload "HKU\$($user.SID)"
         }
     }
     Remove-PSDrive -Name HKU | Out-Null
@@ -1214,31 +1210,27 @@ $appname1 = "Outlook (New)"
     } catch {
         Write-Warning $_.Exception.Message
     }
-
-    # Loop through users and do the same
-    New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS"
-    foreach ($user in $users) {
-        try {
-            $SIDObject = New-Object System.Security.Principal.SecurityIdentifier($user)
-            $account = $SIDObject.Translate([System.Security.Principal.NTAccount]) | Select-Object -Property Value
-        } catch {
-            Write-Warning "Error translating SID '$($user)' to account name."
-            Write-Warning $_.Exception.Message
-        }
-        $mrKey = "HKU:\$user\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\PushNotifications"
-        if (!(Test-Path -Path $mrKey)) {
-            New-Item -Path $mrKey -Force | Out-Null
-        }
-        if (Test-Path -Path $mrKey) {
-            try {
-                New-ItemProperty -Path $mrKey -Name FirstRunSucceeded -Value 0 -PropertyType DWORD -Force -ErrorAction Stop | Out-Null
-                Write-Output "Prepped RealityPortal removal for $account"
-            } catch {
-                Write-Warning $_.Exception.Message
+    # Do the same as above for all users
+    New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS" | Out-Null
+    foreach ($user in ($users | Where-Object {$_.SID -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
+        if (Test-Path -Path $user.UserHive) {
+            reg load "HKU\$($user.SID)" $user.UesrHive
+            $mrKey = "HKU:\$($user.SID)\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\PushNotifications"
+            if (!(Test-Path -Path $mrKey)) {
+                New-Item -Path $mrKey -Force | Out-Null
             }
+            if (Test-Path -Path $mrKey) {
+                try {
+                    New-ItemProperty -Path $mrKey -Name FirstRunSucceeded -Value 0 -PropertyType DWORD -Force -ErrorAction Stop | Out-Null
+                } catch {
+                    Write-Warning $_.Exception.Message
+                }
+            }
+            reg unload "HKU\$($user.SID)"
+            Write-Output "Disabled Live Tiles for $($user.UserName)"
         }
     }
-    Remove-PSDrive -Name HKU
+    Remove-PSDrive -Name HKU | Out-Null
 
     # Remove Microsoft Feeds
     $feedKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Feeds'
@@ -1288,31 +1280,27 @@ $appname1 = "Outlook (New)"
             Write-Warning $_.Exception.Message
         }
     }
-
-    # Loop through users and do the same
-    New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS"
-    foreach ($user in $users) {
-        try {
-            $SIDObject = New-Object System.Security.Principal.SecurityIdentifier($user)
-            $account = $SIDObject.Translate([System.Security.Principal.NTAccount]) | Select-Object -Property Value
-        } catch {
-            Write-Warning "Error translating SID '$($user)' to account name."
-            Write-Warning $_.Exception.Message
-        }
-        $mrKey = "HKU:\$user\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\NewStartPanel"
-        if (!(Test-Path -Path $mrKey)) {
-            New-Item -Path $mrKey -Force | Out-Null
-        }
-        if (Test-Path -Path $mrKey) {
-            try {
-                New-ItemProperty -Path $mrKey -Name "{2cc5ca98-6485-489a-920e-b3e88a6ccce3}" -Value 1 -PropertyType DWORD -Force -ErrorAction Stop | Out-Null
-                Write-Output "Prepped RealityPortal removal for $account"
-            } catch {
-                Write-Warning $_.Exception.Message
+    # Do the same as above for all users
+    New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS" | Out-Null
+    foreach ($user in ($users | Where-Object {$_.SID -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
+        if (Test-Path -Path $user.UserHive) {
+            reg load "HKU\$($user.SID)" $user.UesrHive
+            $picKey = "HKU:\$($user.SID)\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\NewStartPanel"
+            if (!(Test-Path -Path $picKey)) {
+                New-Item -Path $picKey -Force | Out-Null
             }
+            if (Test-Path -Path $picKey) {
+                try {
+                    New-ItemProperty -Path $picKey -Name "{2cc5ca98-6485-489a-920e-b3e88a6ccce3}" -Value 1 -PropertyType DWORD -Force -ErrorAction Stop | Out-Null
+                } catch {
+                    Write-Warning $_.Exception.Message
+                }
+            }
+            reg unload "HKU\$($user.SID)"
+            Write-Output "Disabled 'Learn About This Picture' for $($user.UserName)"
         }
     }
-    Remove-PSDrive -Name HKU
+    Remove-PSDrive -Name HKU | Out-Null
 
     # Disale Spotlight
     $slSettings = @(
@@ -1330,29 +1318,29 @@ $appname1 = "Outlook (New)"
             Write-Warning $_.Exception.Message
         }
     }
-    New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS"
-    # Loop through users and do the same
-    foreach ($user in $users) {
-        try {
-            $SIDObject = New-Object System.Security.Principal.SecurityIdentifier($user)
-            $account = $SIDObject.Translate([System.Security.Principal.NTAccount]) | Select-Object -Property Value
-        } catch {
-            Write-Warning "Error translating SID '$($user)' to account name."
-            Write-Warning $_.Exception.Message
-        }
-        $slKey = "HKU:\$user\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
-        if (!(Test-Path -Path $slKey)) {
-            New-Item -Path $slKey -Force | Out-Null
-        }
-        foreach ($setting in $slSettings) {
-            try{
-                New-ItemProperty -Path $slKey -Name $setting.name -Value $setting.value -PropertyType $setting.type -Force -ErrorAction Stop | Out-Null
-            } catch {
-                Write-Warning $_.Exception.Message
+    # Do the same as above for all users
+    New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS" | Out-Null
+    foreach ($user in ($users | Where-Object {$_.SID -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
+        if (Test-Path -Path $user.UserHive) {
+            reg load "HKU\$($user.SID)" $user.UesrHive
+            $slKey = "HKU:\$($user.SID)\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
+            if (!(Test-Path -Path $slKey)) {
+                New-Item -Path $slKey -Force | Out-Null
             }
+            if (Test-Path -Path $slKey){
+                foreach ($setting in $slSettings) {
+                    try{
+                        New-ItemProperty -Path $slKey -Name $setting.name -Value $setting.value -PropertyType $setting.type -Force -ErrorAction Stop | Out-Null
+                    } catch {
+                        Write-Warning $_.Exception.Message
+                    }
+                }
+            }
+            reg unload "HKU\$($user.SID)"
+            Write-Output "Disabled Spotlight for $($user.UserName)"
         }
     }
-    Remove-PSDrive -Name HKU
+    Remove-PSDrive -Name HKU | Out-Null
 
     # Disable Windows Spotlight on background"
     $slbgKey = 'HKCU:\Software\Policies\Microsoft\Windows\CloudContent'
@@ -1371,28 +1359,29 @@ $appname1 = "Outlook (New)"
         }
     }
     New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS"
-    # Loop through users and do the same
-    foreach ($user in $users) {
-        try {
-            $SIDObject = New-Object System.Security.Principal.SecurityIdentifier($user)
-            $account = $SIDObject.Translate([System.Security.Principal.NTAccount]) | Select-Object -Property Value
-        } catch {
-            Write-Warning "Error translating SID '$($user)' to account name."
-            Write-Warning $_.Exception.Message
-        }
-        $slbgKey = "HKU:\$user\Software\Policies\Microsoft\Windows\CloudContent"
-        if (!(Test-Path -Path $slbgKey)) {
-            New-Item -Path $slbgKey -Force | Out-Null
-        }
-        foreach ($setting in $slbgSettings) {
-            try{
-                New-ItemProperty -Path $slbgKey -Name $setting.name -Value $setting.value -PropertyType $setting.type -Force -ErrorAction Stop | Out-Null
-            } catch {
-                Write-Warning $_.Exception.Message
+    # Do the same as above for all users
+    New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS" | Out-Null
+    foreach ($user in ($users | Where-Object {$_.SID -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
+        if (Test-Path -Path $user.UserHive) {
+            reg load "HKU\$($user.SID)" $user.UesrHive
+            $slbgKey = "HKU:\$($user.SID)\Software\Policies\Microsoft\Windows\CloudContent"
+            if (!(Test-Path -Path $slbgKey)) {
+                New-Item -Path $slbgKey -Force | Out-Null
             }
+            if (Test-Path -Path $slbgKey) {
+                foreach ($setting in $slbgSettings) {
+                    try{
+                        New-ItemProperty -Path $slbgKey -Name $setting.name -Value $setting.value -PropertyType $setting.type -Force -ErrorAction Stop | Out-Null
+                    } catch {
+                        Write-Warning $_.Exception.Message
+                    }
+                }
+            }
+            reg unload "HKU\$($user.SID)"
+            Write-Output "Disabled 'Spotlight for Background' for $($user.UserName)"
         }
     }
-    Remove-PSDrive -Name HKU
+    Remove-PSDrive -Name HKU | Out-Null
 
     # Restore old right-click menu
     $clsKey = 'HKCU:\Software\Classes\CLSID\{86CA1AA0-34AA-4E8B-A509-50C905BAE2A2}'
@@ -1409,32 +1398,31 @@ $appname1 = "Outlook (New)"
         Write-Warning $_.Exception.Message
     }
     New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS"
-    # Loop through users and do the same
-    foreach ($user in $users) {
-        try {
-            $SIDObject = New-Object System.Security.Principal.SecurityIdentifier($user)
-            $account = $SIDObject.Translate([System.Security.Principal.NTAccount]) | Select-Object -Property Value
-        } catch {
-            Write-Warning "Error translating SID '$($user)' to account name."
-            Write-Warning $_.Exception.Message
-        }
-        $clsKey = "HKU:\$user\Software\Classes\CLSID\{86CA1AA0-34AA-4E8B-A509-50C905BAE2A2}"
-        $clsSubKey = "$($clsKey)\InprocServer32"
-        if (!(Test-Path -Path $clsKey)) {
-            New-Item -Path $clsKey -Force | Out-Null
-        }
-        if (!(Test-Path -Path $clsSubKey)) {
-            New-Item -Path $clsSubKey -Force | Out-Null
-        }
-        foreach ($setting in $slbgSettings) {
-            try{
-                New-ItemProperty -Path $clsSubKey -Name "(Default)" -Value "" -PropertyType String -Force -ErrorAction Stop | Out-Null
-            } catch {
-                Write-Warning $_.Exception.Message
+    # Do the same as above for all users
+    New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS" | Out-Null
+    foreach ($user in ($users | Where-Object {$_.SID -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
+        if (Test-Path -Path $user.UserHive) {
+            reg load "HKU\$($user.SID)" $user.UesrHive
+            $clsKey = "HKU:\$($user.SID)\Software\Classes\CLSID\{86CA1AA0-34AA-4E8B-A509-50C905BAE2A2}"
+            $clsSubKey = "$($clsKey)\InprocServer32"
+            if (!(Test-Path -Path $clsKey)) {
+                New-Item -Path $clsKey -Force | Out-Null
             }
+            if (!(Test-Path -Path $clsSubKey)) {
+                New-Item -Path $clsSubKey -Force | Out-Null
+            }
+            foreach ($setting in $slbgSettings) {
+                try{
+                    New-ItemProperty -Path $clsSubKey -Name "(Default)" -Value "" -PropertyType String -Force -ErrorAction Stop | Out-Null
+                } catch {
+                    Write-Warning $_.Exception.Message
+                }
+            }
+            reg unload "HKU\$($user.SID)"
+            Write-Output "Disabled 'Spotlight for Background' for $($user.UserName)"
         }
     }
-    Remove-PSDrive -Name HKU
+    Remove-PSDrive -Name HKU | Out-Null
 
     # Win 11 Disable Feeds
     $feedKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Dsh'
@@ -1470,6 +1458,14 @@ $appname1 = "Outlook (New)"
         Write-Output "Disabled Edge first-run experience"
     } catch {
         Write-Warning $_.Expression.Message
+    }
+
+    # Disable userlist on lockscreen
+    $lsKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    try {
+        New-ItemProperty -Path $lsKey -Name DisableBackButton -Value 1 -PropertyType DWORD -Force -ErrorAction Stop | Out-Null
+    } catch {
+        Write-Warning $_.Exception.Message
     }
 
     $oemKey = "HKU\DEFAULT\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
