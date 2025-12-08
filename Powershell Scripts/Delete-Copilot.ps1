@@ -785,10 +785,41 @@ function Remove-Bloat {
         if ($choice -like "*OneDrive*") {
             # Stop any running OneDrive processes
             Stop-Process -Name "OneDrive" -Force -ErrorAction SilentlyContinue | Out-Null
+            # Load HKEY_CLASSES_ROOT hive if it's not already loaded...
+            if ((Get-PSDrive -PSProvider Registry).Name -notcontains 'HKCR') {
+                New-PSDrive -Name HKCR -PSProvider Registry -Root 'HKEY_CLASSES_ROOT' | Out-Null
+                $removeHKCR = $true
+            }
+            try {
+                Set-ItemProperty -Path "HKCR:\CLSID\{018D5C66-4533-4307-9B53-224DE2ED1FE6}" -Name "System.IsPinnedToNameSpaceTree" -Value 0 -ErrorAction Stop
+                Set-ItemProperty -Path "HKCR:\Wow6432Node\CLSID\{018D5C66-4533-4307-9B53-224DE2ED1FE6}" -Name "System.IsPinnedToNameSpaceTree" -Value 0 -ErrorAction Stop
+            } catch {
+                Write-Warning $_.Exception.Message
+            }
+            if ($removeHKCR) {
+                Remove-PSDrive -Name HKCR | Out-Null
+                Remove-Variable -Name removeHKCR
+            }
             # Load the HKEY_USERS hive if it's not already loaded...
             if ((Get-PSDrive -PSProvider Registry).Name -notcontains 'HKU') {
                 New-PSDrive -Name HKU -PSProvider Registry -Root 'HKEY_USERS' | Out-Null
                 $removeHKU = $true
+            }
+            # Remove %programdata%\Microsoft OneDrive
+            $PDOD = Join-Path -Path $env:PROGRAMDATA -ChildPath "\Microsoft OneDrive"
+            if ( Test-Path -Path $PDOD -PathType Container ) {
+                try {
+                    Remove-Item -Path $PDOD -Recurse -Force -ErrorAction Stop
+                } catch {
+                    Write-Warning $_.Exception.Message
+                }
+            }
+            if ( Test-Path -Path "C:\OneDriveTemp" -PathType Container ) {
+                try {
+                    Remove-Item -Path "C:\OneDriveTemp" -Recurse -Force -ErrorAction Stop
+                } catch {
+                    Write-Warning $_.Exception.Message
+                }
             }
             # Load the default user hive that gets copied for every new user profile
             reg load "HKU\DEFAULT" "C:\Users\Default\NTUSER.DAT"
@@ -799,12 +830,17 @@ function Remove-Bloat {
             # Unload the HKEY_USERS hive if we loaded it a few steps earlier
             if ($removeHKU) {
                 Remove-PSDrive -Name HKU | Out-Null
-                Remove-Variable removeHKU
+                Remove-Variable -Name removeHKU
             }
             # Uninstall OneDrive from current user
-            Start-Process -FilePath "$odp" -ArgumentList "/uninstall" -NoNewWindow -Wait
+            Start-Process -FilePath "$odp" -ArgumentList "/uninstall /allusers" -NoNewWindow -Wait
             try {
-                New-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows' -Name DisableFileSyncNGSC -Value 1 -PropertyType DWORD -Force -ErrorAction Stop | Out-Null
+                if (-not (Test-Path -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\OneDrive")) {
+                    New-Item -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\OneDrive" -Force -ErrorAction Stop | Out-Null
+                }
+                if (Test-Path -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\OneDrive") {
+                    New-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows' -Name DisableFileSyncNGSC -Value 1 -PropertyType DWORD -Force -ErrorAction Stop | Out-Null
+                }
             } catch {
                 Write-Warning $_.Exception.Message
             }
@@ -813,17 +849,82 @@ function Remove-Bloat {
                 New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS" | Out-Null
                 $removeHKU = $true
             }
-            foreach ($user in ($users | Where-Object {$_.SID -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
-                reg load "HKU\$($user.SID)" $user.UserHive
-                $runKey = "HKU:\$($user.SID)\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
-                $odVal = Get-ItemProperty -Path $runKey -Name OneDriveSetup
-                if ($odVal -eq $null) {
+            #foreach ($user in ($users | Where-Object {$_.SID -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
+            foreach ($user in $users) {
+                $UserProfilePath = Get-ItemPropertyValue -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$($user.SID)" -Name ProfileImagePath
+                $UserSMP = Join-Path -Path $UserProfilePath -ChildPath "\AppData\Roaming\Microsoft\Windows\Start Menu\Programs"
+                $UserODPaths = @(
+                    'AppData\Local\Microsoft\OneDrive'
+                    'AppData\Local\OneDrive'
+                    'OneDrive'
+                )
+                foreach ($ODpath in $UserODPaths) {
+                    #$UserOneDrivePath = Join-Path -Path $UserProfilePath -ChildPath "\AppData\Local\Microsoft\OneDrive"
+                    $UserOneDrivePath = Join-Path -Path $UserProfilePath -ChildPath $ODPath
+                    if (Test-Path -Path $UserOneDrivePath) {
+                        try {
+                            Remove-Item -Path $UserOneDrivePath -Recurse -Force -ErrorAction Stop
+                        } catch {
+                            Write-Warning $_.Exception.Message
+                        }
+                    }
+                }
+                if (Test-Path -Path "$($UserSMP)\OneDrive.lnk") {
                     try {
-                        New-ItemProperty -Path $runKey -Name OneDriveSetup -Value "$($odp) /uninstall" -PropertyType String -Force -ErrorAction Stop | Out-Null
+                        Remove-Item -Path "$($UserSMP)\OneDrive.lnk" -Force -ErrorAction Stop
                     } catch {
                         Write-Warning $_.Exception.Message
                     }
                 }
+                $odValues = @(
+                    'OneDriveSetup'
+                    'OneDrive'
+                )
+                reg load "HKU\$($user.SID)" $user.UserHive
+                $runKey = "HKU:\$($user.SID)\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+                $extKey = "HKU:\$($user.SID)\Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked"
+                if (-not (Test-Path -Path $extKey -PathType Container)) {
+                    try {
+                        New-Item -Path $extKey -ItemType Container -ErrorAction Stop
+                    } catch {
+                        Write-Warning $_.Exception.Message
+                    }
+                }
+                if (Test-Path -Path $extKey -PathType Container) {
+                    try {
+                        New-ItemProperty -Path $extKey -Name "{1FA0E654-C9F2-4A1F-9800-B9A75D744B00}" -Value "" -PropertyType String -ErrorAction Stop
+                    } catch {
+                        Write-Warning $_.Exception.Message
+                    }
+                }
+                foreach ($i in $OdValues) {
+                    $odVal = Get-ItemProperty -Path $runKey -Name $i
+                    if (-not ($odVal -eq $null)) {
+                        if ($runKey -eq 'OneDrive') {
+                            $odPath = $odVal.$runKey.split()[0]
+                            if (Test-Path -Path $odPath -PathType Leaf) {
+                                try {
+                                    Remove-Item -Path $odPath -Force
+                                } catch {
+                                    Write-Warning $_.Exception.Message
+                                }
+                            }
+                        }
+                        try {
+                            Remove-ItemProperty -Path $runKey -Name $i
+                            Write-Output "Removed key $($i) for user $($user.UserName)"
+                        } catch {
+                            Write-Warning $_.ExceptionMessage
+                        }
+                    }
+                }
+                #if ($odVal -eq $null) {
+                #    try {
+                #        New-ItemProperty -Path $runKey -Name OneDriveSetup -Value "$($odp) /uninstall" -PropertyType String -Force -ErrorAction Stop | Out-Null
+                #    } catch {
+                #        Write-Warning $_.Exception.Message
+                #    }
+                #}
                 reg unload "HKU\$($user.SID)"
                 Write-Output "Removed OneDrive setup from $($user.UserName)"
             }
@@ -897,7 +998,7 @@ function Remove-Bloat {
     New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS" | Out-Null
     foreach ($user in ($users | Where-Object {$_.SID -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
         if (Test-Path -Path $user.UserHive) {
-            reg load "HKU\$($user.SID)" $user.UesrHive
+            reg load "HKU\$($user.SID)" $user.UserHive
             $wsKey = "HKU:\$($user.SID)\SOFTWARE\Microsoft\Windows\CurrentVersion\Search"
             if (!(Test-Path -Path $wsKey)) {
                 New-Item -Path $wsKey -Force | Out-Null
@@ -935,7 +1036,7 @@ function Remove-Bloat {
     New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS" | Out-Null
     foreach ($user in ($users | Where-Object {$_.SID -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
         if (Test-Path -Path $user.UserHive) {
-            reg load "HKU\$($user.SID)" $user.UesrHive
+            reg load "HKU\$($user.SID)" $user.UserHive
             $pKey = "HKU:\$($user.SID)\Software\Microsoft\Siuf\Rules"
             if (!(Test-Path -Path $pKey)) {
                 New-Item -Path $pKey -Force | Out-Null
@@ -971,7 +1072,7 @@ function Remove-Bloat {
     New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS" | Out-Null
     foreach ($user in ($users | Where-Object {$_.SID -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
         if (Test-Path -Path $user.UserHive) {
-            reg load "HKU\$($user.SID)" $user.UesrHive
+            reg load "HKU\$($user.SID)" $user.UserHive
             $pplKey = "HKU:\$($user.SID)\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\People"
             if (!(Test-Path -Path $pplKey)) {
                 New-Item -Path $pplKey -Force | Out-Null
@@ -1025,7 +1126,7 @@ function Remove-Bloat {
     New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS" | Out-Null
     foreach ($user in ($users | Where-Object {$_.SID -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
         if (Test-Path -Path $user.UserHive) {
-            reg load "HKU\$($user.SID)" $user.UesrHive
+            reg load "HKU\$($user.SID)" $user.UserHive
             $items = @(
                 @{ key = "HKU:\$($user.SID)\SOFTWARE\Microsoft\Personalization\Settings"; names = @('AcceptedPrivacyPolicy'); values = @(0); types = @('DWORD') }
                 @{ key = "HKU:\$($user.SID)\SOFTWARE\Microsoft\InputPersonalization"; names = @('RestrictImplicitTextCollection','RestrictImplicitInkCollection'); values = @(1,1); types = @('DWORD','DWORD') }
@@ -1127,7 +1228,7 @@ function Remove-Bloat {
     New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS" | Out-Null
     foreach ($user in ($users | Where-Object {$_.SID -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
         if (Test-Path -Path $user.UserHive) {
-            reg load "HKU\$($user.SID)" $user.UesrHive
+            reg load "HKU\$($user.SID)" $user.UserHive
             $oemKey = "HKU:\$($user.SID)\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
             if (!(Test-Path -Path $oemKey)) {
                 New-Item -Path $oemKey -Force | Out-Null
@@ -1161,7 +1262,7 @@ function Remove-Bloat {
     New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS" | Out-Null
     foreach ($user in ($users | Where-Object {$_.SID -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
         if (Test-Path -Path $user.UserHive) {
-            reg load "HKU\$($user.SID)" $user.UesrHive
+            reg load "HKU\$($user.SID)" $user.UserHive
             $mrKey = "HKU:\$($user.SID)\Software\Microsoft\Windows\CurrentVersion\Holographic"
             if (!(Test-Path -Path $mrKey)) {
                 New-Item -Path $mrKey -Force | Out-Null
@@ -1214,7 +1315,7 @@ function Remove-Bloat {
     New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS" | Out-Null
     foreach ($user in ($users | Where-Object {$_.SID -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
         if (Test-Path -Path $user.UserHive) {
-            reg load "HKU\$($user.SID)" $user.UesrHive
+            reg load "HKU\$($user.SID)" $user.UserHive
             $mrKey = "HKU:\$($user.SID)\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\PushNotifications"
             if (!(Test-Path -Path $mrKey)) {
                 New-Item -Path $mrKey -Force | Out-Null
@@ -1284,7 +1385,7 @@ function Remove-Bloat {
     New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS" | Out-Null
     foreach ($user in ($users | Where-Object {$_.SID -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
         if (Test-Path -Path $user.UserHive) {
-            reg load "HKU\$($user.SID)" $user.UesrHive
+            reg load "HKU\$($user.SID)" $user.UserHive
             $picKey = "HKU:\$($user.SID)\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\NewStartPanel"
             if (!(Test-Path -Path $picKey)) {
                 New-Item -Path $picKey -Force | Out-Null
@@ -1322,7 +1423,7 @@ function Remove-Bloat {
     New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS" | Out-Null
     foreach ($user in ($users | Where-Object {$_.SID -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
         if (Test-Path -Path $user.UserHive) {
-            reg load "HKU\$($user.SID)" $user.UesrHive
+            reg load "HKU\$($user.SID)" $user.UserHive
             $slKey = "HKU:\$($user.SID)\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
             if (!(Test-Path -Path $slKey)) {
                 New-Item -Path $slKey -Force | Out-Null
@@ -1363,7 +1464,7 @@ function Remove-Bloat {
     New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS" | Out-Null
     foreach ($user in ($users | Where-Object {$_.SID -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
         if (Test-Path -Path $user.UserHive) {
-            reg load "HKU\$($user.SID)" $user.UesrHive
+            reg load "HKU\$($user.SID)" $user.UserHive
             $slbgKey = "HKU:\$($user.SID)\Software\Policies\Microsoft\Windows\CloudContent"
             if (!(Test-Path -Path $slbgKey)) {
                 New-Item -Path $slbgKey -Force | Out-Null
@@ -1402,7 +1503,7 @@ function Remove-Bloat {
     New-PSDrive -Name HKU -PSProvider Registry -Root "HKEY_USERS" | Out-Null
     foreach ($user in ($users | Where-Object {$_.SID -ne ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value})) {
         if (Test-Path -Path $user.UserHive) {
-            reg load "HKU\$($user.SID)" $user.UesrHive
+            reg load "HKU\$($user.SID)" $user.UserHive
             $clsKey = "HKU:\$($user.SID)\Software\Classes\CLSID\{86CA1AA0-34AA-4E8B-A509-50C905BAE2A2}"
             $clsSubKey = "$($clsKey)\InprocServer32"
             if (!(Test-Path -Path $clsKey)) {
@@ -1507,6 +1608,7 @@ function Remove-Bloat {
     reg add "HKU\DEFAULT\Software\Microsoft\InputPersonalization\TrainedDataStore" /v HarvestContacts /t REG_DWORD /d 0x0000000 /f
     reg add "HKU\DEFAULT\Software\Microsoft\windows\CurrentVersion\Explorer\HideDesktopIcons\NewStartPanel" /v "{2cc5ca98-6485-489a-920e-b3e88a6ccce3}" /t REG_DWORD /d 0x00000001 /f
     reg add "HKU\DEFAULT\Software\Classes\CLSID\{86CA1AA0-34AA-4E8B-A509-50C905BAE2A2}\InprocServer32" /ve /f
+    reg add "HKU\DEFAULT\Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked" /v " {1FA0E654-C9F2-4A1F-9800-B9A75D744B00}" /t REG_SZ /d "" /f
     reg delete "HKU\DEFAULT\Software\Microsoft\Windows\CurrentVersion\Run" /v "OneDriveSetup" /f
     reg unload HKU\DEFAULT
     Remove-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" -Name AllowDevelopmentWithoutDevLicense -Force -ErrorAction SilentlyContinue | Out-Null
